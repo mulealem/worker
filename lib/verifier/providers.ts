@@ -18,6 +18,7 @@
 import { TransportPool, type PoolConfig } from "./pool.js";
 import { directFetchAdapter, type TransportAdapter } from "./transport.js";
 import { getSharedRelayBalancer } from "./relays.js";
+import { isCbeNoReceipt } from "./parsers/cbe.js";
 import type { Provider } from "./types.js";
 
 function poolFor(
@@ -92,6 +93,7 @@ export function getProviderPool(provider: Provider): TransportPool {
         totalTimeoutMs: numEnv("CBE_RELAY_TOTAL_TIMEOUT_MS", 0),
         perAttemptTimeoutMs: numEnv("CBE_RELAY_ATTEMPT_TIMEOUT_MS", 60_000),
         failureThreshold: Number.POSITIVE_INFINITY,
+        isAnswer: (_status, body) => isCbeNoReceipt(body),
       });
       break;
     case "boa":

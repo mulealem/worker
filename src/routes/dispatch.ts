@@ -31,7 +31,7 @@ const DispatchJobBody = z.object({
   paymentId: z.string().min(1).max(128),
   attempts: z.number().int().min(0).max(100),
   maxAttempts: z.number().int().min(1).max(100),
-  /** Optional idempotency token. If the worker has already seen it, ack and no-op. */
+  /** Part of the contract, but unused: the worker dedupes on `jobId`. */
   idempotencyKey: z.string().min(1).max(256).optional(),
 });
 
@@ -57,9 +57,6 @@ export function dispatchRouter(): Router {
       paymentId: body.paymentId,
       attempts: body.attempts,
       maxAttempts: body.maxAttempts,
-      ...(body.idempotencyKey !== undefined
-        ? { idempotencyKey: body.idempotencyKey }
-        : {}),
     });
     logv.info(
       `dispatch accepted jobId=${body.jobId} paymentId=${body.paymentId} ` +
@@ -112,7 +109,6 @@ export function dispatchRouter(): Router {
         paymentId: c.paymentId,
         attempts: c.attempts,
         maxAttempts: c.maxAttempts,
-        idempotencyKey: `boot:${c.jobId}`,
       });
     }
 

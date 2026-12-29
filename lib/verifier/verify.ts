@@ -60,13 +60,13 @@ export type Project = {
   apiKey: string;
   callbackUrl: string;
 };
-import { findBankUrl, detectProvider } from "./detector.js";
+import { findBankUrl, detectProvider, dashenQrToUrl } from "./detector.js";
 import { fetchCbeApi, fetchHtml, fetchPdf, fetchMpesaApi } from "./fetcher.js";
 import { extractText, detectProviderFromText } from "./ocr.js";
 import { extractQrPayloads } from "./qr.js";
 import { parseCbeFromApiJson } from "./parsers/cbe.js";
 import { parseCbeBirrFromPdfBuffer, buildCbeBirrUrl } from "./parsers/cbe-birr.js";
-import { parseDashenFromPdfBuffer } from "./parsers/dashen.js";
+import { parseDashenFromUrl } from "./parsers/dashen.js";
 import { parseAwashFromHtml } from "./parsers/awash.js";
 import { parseBoaFromUrl } from "./parsers/boa.js";
 import { parseZemenFromPdfBuffer } from "./parsers/zemen.js";
@@ -134,8 +134,7 @@ export async function verifyFromUrl(
         break;
       }
       case "dashen": {
-        const buf = await fetchPdf(url, provider);
-        data = await parseDashenFromPdfBuffer(buf, url);
+        data = await parseDashenFromUrl(url);
         break;
       }
       case "zemen": {
@@ -249,7 +248,8 @@ async function verifyFromImage(payment: VerifiablePayment): Promise<{
   }
   let lastQrLookupError: string | null = null;
   let lastQrUnsupportedError: string | null = null;
-  for (const payload of qrPayloads) {
+  for (const scanned of qrPayloads) {
+    const payload = dashenQrToUrl(scanned) ?? scanned;
     logv.info(`QR payload: ${payload}`);
     try {
       const provider = detectProvider(payload);
@@ -603,9 +603,7 @@ async function verifyFromTransactionNumber(
         break;
       }
       case "dashen": {
-        url = `https://receipt.dashensuperapp.com/receipt/${encodeURIComponent(trimmed)}`;
-        const buf = await fetchPdf(url, "dashen");
-        data = await parseDashenFromPdfBuffer(buf, url);
+        data = await parseDashenFromUrl(trimmed);
         data.extractionMethod = "txn-dashen";
         break;
       }

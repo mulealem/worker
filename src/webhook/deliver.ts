@@ -12,8 +12,8 @@
  *      - non-2xx and attempts >= maxAttempts → DEAD_LETTER
  *
  * Backoff schedule: 5s, 15s, 45s, 5m (matches the dashboard's previous
- * behaviour). The worker schedules `nextAttemptAt` and the dashboard simply
- * respects that timestamp on the next claim.
+ * behaviour). `webhook/queue.ts` retries at `nextAttemptAt`; the dashboard's
+ * sweep uses the same timestamp if this worker is gone by then.
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
@@ -52,6 +52,8 @@ export interface DeliverWebhookOutcome {
   lastError?: string | null;
   responseBody?: string;
   attempt: number;
+  /** When to try again. Set only when `finalStatus` is PENDING. */
+  nextAttemptAt?: Date;
 }
 
 export async function deliverWebhook(
@@ -65,11 +67,16 @@ export async function deliverWebhook(
 
   // Re-sign when the original delivery was wired to a Webhook subscription
   // (so the merchant's signatures stay valid even if the secret rotated).
-  // Otherwise the original signature travels through unchanged.
+  // Otherwise the original signature travels through unchanged, except that
+  // rows queued before the dashboard added the documented `sha256=` prefix
+  // get it here.
+  const storedSignature = claim.signature.startsWith("sha256=")
+    ? claim.signature
+    : `sha256=${claim.signature}`;
   const signature =
     signingSecret && claim.webhookUrl
-      ? signBody(claim.payload, signingSecret) ?? claim.signature
-      : claim.signature;
+      ? signBody(claim.payload, signingSecret) ?? storedSignature
+      : storedSignature;
 
   logv.info(
     `delivery attempt=${attempt}/${claim.maxAttempts} url=${url} ` +
@@ -93,6 +100,9 @@ export async function deliverWebhook(
         "x-pygate-attempt": String(attempt),
       },
       body: claim.payload,
+      // The dashboard vets the merchant's URL before queueing. Following a
+      // redirect would let that URL point us at an internal address instead.
+      redirect: "manual",
       signal: controller.signal,
     });
     statusCode = res.status;
@@ -170,6 +180,7 @@ export async function deliverWebhook(
     lastError: lastError ?? `HTTP ${statusCode}`,
     responseBody: responseBody.slice(0, 4096),
     attempt,
+    nextAttemptAt,
   };
 }
 

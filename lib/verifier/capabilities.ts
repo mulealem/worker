@@ -64,7 +64,7 @@ export const PROVIDER_CAPABILITIES: Record<Provider, ProviderCapabilities> = {
     sms: false,
     transactionNumber: true,
     transactionNumberHelper:
-      "For Dashen: paste the receipt URL from receipt.dashensuperapp.com or the transaction reference.",
+      "For Dashen: paste the receipt URL from receipts.dashenbanksc.com or the 16-character FT Ref.",
     requiresPhoneNumber: false,
   },
   awash: {

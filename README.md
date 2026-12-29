@@ -41,7 +41,11 @@ truth for every row in the database.
 
 - Dashboard → worker: `POST /internal/dispatch/jobs` with
   `{ jobId, paymentId, attempts, maxAttempts, idempotencyKey? }`. The
-  worker returns `202` + `{ accepted, deduped }`.
+  worker returns `202` + `{ accepted, deduped }`. It dedupes on `jobId`
+  while it holds the job.
+- Dashboard → worker: `POST /internal/webhook/deliver` with `{ deliveryId }`.
+  Same `202` answer; the worker claims that delivery, sends it to the
+  merchant, retries (5s, 15s, 45s, 5m) and reports each outcome.
 - Worker → dashboard: `postVerifierResult` / `postVerifierRetry` /
   `postVerifierFail` (existing). State lives in the dashboard DB.
 - Worker → dashboard: optional fire-and-forget heartbeat to
@@ -49,6 +53,8 @@ truth for every row in the database.
   source of truth.
 - On boot: `GET /internal/dispatch/pending` (single call, capped at
   500 jobs per round). Seeded jobs are pushed into the in-memory queue.
+- On SIGTERM: new pushes get `503`, and running jobs and webhooks have
+  `WORKER_SHUTDOWN_GRACE_MS` (default 60s) to finish and report.
 
 ## Running locally
 

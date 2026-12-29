@@ -14,16 +14,17 @@
  *                                         → CBE new-token API
  *   `FT…` + 8-digit suffix              → CBE new-token (legacy URL form)
  *   `FT…` + 5-digit suffix              → Bank of Abyssinia JSON API
- *   16-digit reference                  → Dashen
+ *   16 characters like B22WDTI000000001 → Dashen
  *   10-char alphanumeric + phone        → CBE Birr (phone required)
  *   10-char alphanumeric, no phone      → Telebirr
  *   everything else                     → Telebirr (best-effort fallback)
  */
 
 import { fetchCbeApi, fetchPdf } from "./fetcher.js";
+import { dashenQrToUrl } from "./detector.js";
 import { parseCbeFromApiJson } from "./parsers/cbe.js";
 import { parseBoaFromUrl } from "./parsers/boa.js";
-import { parseDashenFromPdfBuffer } from "./parsers/dashen.js";
+import { DASHEN_REFERENCE_RE, parseDashenFromUrl } from "./parsers/dashen.js";
 import { parseTelebirrFromUrl } from "./parsers/telebirr.js";
 import type { Provider, ReceiptData } from "./types.js";
 import { log } from "..\/log.js";
@@ -44,7 +45,7 @@ export type SmartVerifyOutcome =
   | { ok: false; provider: Provider | null; status: number | null; error: string };
 
 export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVerifyOutcome> {
-  const reference = input.reference.trim();
+  const reference = dashenQrToUrl(input.reference) ?? input.reference.trim();
   const suffix = (input.suffix ?? "").trim();
   logv.info(`runSmartVerify reference=${reference.slice(0, 40)}… suffix=${suffix}`);
 
@@ -59,9 +60,8 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         data.extractionMethod = "smart-cbe-api";
         return { ok: true, provider: "cbe", data };
       }
-      if (host === "receipt.dashensuperapp.com") {
-        const buf = await fetchPdf(reference, "dashen");
-        const data = await parseDashenFromPdfBuffer(buf, reference);
+      if (host === "receipts.dashenbanksc.com" || host === "receipt.dashensuperapp.com") {
+        const data = await parseDashenFromUrl(reference);
         data.extractionMethod = "smart-dashen";
         return { ok: true, provider: "dashen", data };
       }
@@ -89,6 +89,19 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
   }
 
   // 2. Bare reference — dispatch by shape.
+
+  // Dashen FT Ref. Checked before CBE, whose tokens it also looks like.
+  if (DASHEN_REFERENCE_RE.test(reference)) {
+    try {
+      const data = await parseDashenFromUrl(reference);
+      data.extractionMethod = "smart-dashen-16";
+      return { ok: true, provider: "dashen", data };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = (err as { status?: number | null }).status ?? null;
+      return { ok: false, provider: "dashen", status, error: msg };
+    }
+  }
 
   // 2a. CBE new-token form: 15-40 char alphanumeric token.
   if (/^[A-Za-z0-9_-]{15,40}$/.test(reference) && !suffix) {
@@ -134,21 +147,6 @@ export async function runSmartVerify(input: SmartVerifyInput): Promise<SmartVeri
         const status = (err as { status?: number | null }).status ?? null;
         return { ok: false, provider: "boa", status, error: msg };
       }
-    }
-  }
-
-  // 2c. 16-digit reference → Dashen.
-  if (/^\d{16}$/.test(reference)) {
-    const url = `https://receipt.dashensuperapp.com/receipt/${reference}`;
-    try {
-      const buf = await fetchPdf(url, "dashen");
-      const data = await parseDashenFromPdfBuffer(buf, url);
-      data.extractionMethod = "smart-dashen-16";
-      return { ok: true, provider: "dashen", data };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = (err as { status?: number | null }).status ?? null;
-      return { ok: false, provider: "dashen", status, error: msg };
     }
   }
 

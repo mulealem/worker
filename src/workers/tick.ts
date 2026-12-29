@@ -28,6 +28,7 @@ import {
   postVerifierRetry,
 } from "../dashboard-client.js";
 import { runVerifierJob } from "../verifier/run.js";
+import { settleWithin } from "../settle.js";
 import { log } from "../log.js";
 import {
   cancelAllRetries,
@@ -43,7 +44,9 @@ import { backoffMs } from "./backoff.js";
 
 const logv = log.child({ module: "tick" });
 
-let executorRunning = false;
+let stopping = false;
+/** Jobs being executed right now; `drainWorkers` waits for these. */
+const running = new Set<Promise<void>>();
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let started = false;
 
@@ -136,7 +139,13 @@ async function processOne(job: DispatchJob): Promise<void> {
         await postVerifierFail(job.jobId, { lastError });
         markDone(job.jobId);
       } else {
-        await postVerifierRetry(job.jobId, { lastError: msg });
+        const { terminal } = await postVerifierRetry(job.jobId, { lastError: msg });
+        if (terminal) {
+          // The dashboard's saved count says the budget is spent (it survives
+          // worker restarts, ours doesn't) and it has marked the job FAILED.
+          markDone(job.jobId);
+          return;
+        }
         // Schedule a local retry via timer (NOT a poll). The job stays
         // marked in-flight until the timer fires so we don't double-execute.
         scheduleRetry(
@@ -170,8 +179,7 @@ async function processOne(job: DispatchJob): Promise<void> {
 }
 
 async function executorLoop(): Promise<void> {
-  const running = new Set<Promise<void>>();
-  while (!isDisabled()) {
+  while (!isDisabled() && !stopping) {
     // At capacity: wait for one in-flight job to settle before admitting
     // another (the queue keeps holding any pushes that arrived meanwhile).
     if (running.size >= MAX_CONCURRENT_JOBS) {
@@ -180,6 +188,7 @@ async function executorLoop(): Promise<void> {
     }
     // Idle until the dispatch queue gets a push notification.
     await nextAvailable();
+    if (stopping) return;
     const job = takeNext();
     if (!job) continue;
     const task = processOne(job).catch((err: unknown) => {
@@ -222,6 +231,7 @@ function startHeartbeat(): void {
 export function startWorkers(): void {
   if (started) return;
   started = true;
+  stopping = false;
 
   if (isDisabled()) {
     logv.warn(`WORKER_DISABLED=1 — executor will not start.`);
@@ -229,13 +239,12 @@ export function startWorkers(): void {
   }
 
   logv.info(`starting push-driven executor (no polling)`);
-  executorRunning = true;
   void executorLoop();
   startHeartbeat();
 }
 
 export function stopWorkers(): void {
-  executorRunning = false;
+  stopping = true;
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
@@ -243,4 +252,16 @@ export function stopWorkers(): void {
   cancelAllRetries();
   started = false;
   logv.info(`executor stopped`);
+}
+
+/**
+ * Stop taking jobs and wait up to `graceMs` for the running ones to post their
+ * result. Returns how many were still running when the grace period ended.
+ * Jobs that never started keep their DB row and are recovered by the next
+ * worker's boot reconciliation or by the dashboard's sweep.
+ */
+export async function drainWorkers(graceMs: number): Promise<number> {
+  stopWorkers();
+  await settleWithin([...running], graceMs);
+  return running.size;
 }

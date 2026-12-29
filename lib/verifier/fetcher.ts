@@ -1,8 +1,8 @@
 /**
  * Fetcher for the 8 bank receipt transports.
  *
- *   - HTML          : Telebirr, Awash        → fetchHtml (transport pool)
- *   - PDF           : CBE, Dashen, Zemen, CBE Birr → fetchPdf (transport pool)
+ *   - HTML          : Telebirr, Awash, Dashen → fetchHtml (transport pool)
+ *   - PDF           : Zemen, CBE Birr        → fetchPdf (transport pool)
  *   - JSON API      : BoA, CBE token, M-Pesa → fetch*Json / fetchCbeApi / fetchMpesaApi
  *
  * Every transport goes through the per-provider `TransportPool` so we get
@@ -13,6 +13,7 @@
 import { Buffer } from "node:buffer";
 import { getProviderPool } from "./providers.js";
 import { TransportError } from "./transport.js";
+import { isCbeNoReceipt } from "./parsers/cbe.js";
 import { log } from "..\/log.js";
 
 const logv = log.child({ module: "fetcher" });
@@ -127,90 +128,60 @@ export async function fetchBoaJson(slipUrl: string): Promise<BoaSlip> {
 }
 
 /**
- * CBE receipt API fetcher. Extracts the last path segment from URLs like
- * `https://mbreciept.cbe.com.et/{token}` and calls the JSON API, retrying
- * the v2-prefix / unprefixed variants. Goes through the CBE transport pool,
- * which retries on 408/429/5xx up to 4 times with the configured delay.
+ * Fetch a CBE receipt. `receiptUrl` is the link in the receipt's QR code,
+ * `https://mbreciept.cbe.com.et/{token}`; the bank's own page reads the receipt
+ * from `/api/receipt/{token}` on the same host.
+ *
+ * CBE moved here on 2026-12-24. The old mb.cbe.com.et API is suspended.
  */
 export async function fetchCbeApi(receiptUrl: string): Promise<{ json: unknown; raw: string }> {
   const startedAt = Date.now();
   logv.info(`fetchCbeApi receiptUrl=${receiptUrl}`);
 
-  const token = receiptUrl.split("/").pop()?.trim();
-  if (!token || token.length < 6) {
+  const token = decodeURIComponent(new URL(receiptUrl).pathname.split("/").filter(Boolean).pop() ?? "");
+  if (token.length < 6) {
     throw new Error(`Could not extract token from receipt URL: ${receiptUrl}`);
   }
 
-  const candidates: string[] = [token];
-  if (token.startsWith("v2-")) candidates.push(token.slice(3));
-  if (token.startsWith("v1-")) candidates.push(token.slice(3));
-
-  let lastErr: Error | null = null;
-  // Human-readable summary of WHY the last candidate failed — includes the
-  // transport pool's per-adapter errors (timeouts, circuit opened, ...) so
-  // logs and surfaced reasons say what actually happened.
-  let lastDetail = "no candidates attempted";
-  for (const candidate of candidates) {
-    const apiUrl =
-      `https://mb.cbe.com.et/api/v1/transactions/public/transaction-detail/${encodeURIComponent(candidate)}`;
-    logv.info(
-      `fetchCbeApi trying apiUrl=${apiUrl} ` +
-        `candidateLen=${candidate.length} attempt=${candidates.indexOf(candidate) + 1}/${candidates.length}`,
-    );
-
-    const outcome = await getProviderPool("cbe").fetch(apiUrl);
-    if (outcome.kind === "ok") {
-      const raw = outcome.result.body;
-      try {
-        const json = JSON.parse(raw);
-        logv.info(
-          `[verifier] fetchCbeApi OK apiUrl=${apiUrl} adapter=${outcome.adapterId} ` +
-            `elapsedMs=${Date.now() - startedAt}`,
-        );
-        return { json, raw };
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        lastDetail = `non-JSON response: ${lastErr.message}`;
-        logv.warn(
-          `[verifier] fetchCbeApi non-JSON apiUrl=${apiUrl} ` +
-            `elapsedMs=${Date.now() - startedAt} message=${lastErr.message}`,
-        );
-        continue;
-      }
-    }
-    if (outcome.kind === "permanent_fail") {
-      if (outcome.status === 404) {
-        logv.warn(`fetchCbeApi 404 apiUrl=${apiUrl}`);
-        throw new TransportError("STATUS_4XX", `CBE receipt not found (404)`, {
-          status: 404,
-          retryable: false,
-        });
-      }
-      lastErr = new TransportError(
-        "STATUS_4XX",
-        `HTTP ${outcome.status} from CBE API.`,
-        { status: outcome.status, retryable: false },
-      );
-      lastDetail = outcome.error;
-      continue;
-    }
-    const adapterDetail = outcome.adapterErrors.length
-      ? `${outcome.error} [${outcome.adapterErrors
-          .map((e) => `${e.id}: ${e.error}`)
-          .join("; ")}]`
-      : outcome.error;
-    lastErr = new TransportError("NETWORK", `fetchCbeApi exhausted: ${adapterDetail}`, {
-      retryable: false,
-    });
-    lastDetail = adapterDetail;
+  const apiUrl = `https://mbreciept.cbe.com.et/api/receipt/${encodeURIComponent(token)}`;
+  const outcome = await getProviderPool("cbe").fetch(apiUrl);
+  if (outcome.kind === "permanent_fail") {
+    const msg = `CBE receipt lookup failed (${outcome.status ?? "?"}): ${outcome.error}`;
+    logv.warn(`[verifier] ${msg}`);
+    throw new TransportError("STATUS_4XX", msg, { status: outcome.status, retryable: false });
+  }
+  if (outcome.kind === "exhausted") {
+    // Includes what each relay said, so the surfaced reason is the real one.
+    const detail = outcome.adapterErrors.map((e) => `${e.id}: ${e.error}`).join("; ");
+    const msg = `fetchCbeApi exhausted: ${outcome.error}${detail ? ` [${detail}]` : ""}`;
+    logv.warn(`[verifier] ${msg}`);
+    throw new TransportError("NETWORK", msg, { retryable: false });
   }
 
-  const code = lastErr instanceof TransportError ? lastErr.code : "NETWORK";
-  throw new TransportError(
-    code === "STATUS_4XX" ? "STATUS_4XX" : "NETWORK",
-    `fetchCbeApi exhausted: ${lastDetail}`,
-    { retryable: false },
+  const raw = outcome.result.body;
+  if (isCbeNoReceipt(raw)) {
+    logv.warn(`[verifier] fetchCbeApi no receipt elapsedMs=${Date.now() - startedAt}`);
+    // Not "404": CBE also says this about real receipts more than a day or so old.
+    throw new TransportError(
+      "STATUS_5XX",
+      "CBE did not return this receipt. It only answers for recent receipts, so an older real one can get this too.",
+      { status: outcome.result.status, retryable: false },
+    );
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch (err) {
+    // CBE's firewall answers a request it dislikes with HTTP 200 and a web page.
+    throw new TransportError("INVALID_BODY", "CBE answered with a web page instead of a receipt.", {
+      retryable: false,
+      cause: err,
+    });
+  }
+  logv.info(
+    `[verifier] fetchCbeApi OK adapter=${outcome.adapterId} elapsedMs=${Date.now() - startedAt}`,
   );
+  return { json, raw };
 }
 
 interface MpesaApiResponse {

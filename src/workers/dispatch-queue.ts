@@ -3,9 +3,11 @@
  * no periodic polling. The work execution loop (`workers/tick.ts`) drains
  * this queue; failures schedule a retry with backoff via a timer.
  *
- * Dedupe is keyed on `idempotencyKey` (if provided) or `jobId`. The same
- * dispatch notification may arrive twice in flight (dashboard retried) and
- * once more from boot reconciliation — both must no-op.
+ * Dedupe is by LIVE `jobId`: a job is live from the moment it is accepted
+ * until `markDone`, including while it waits on a retry timer. A push for a
+ * live job no-ops, whoever sent it (enqueue, sweep or boot reconciliation).
+ * Once the job is done the same id is accepted again, because a push the
+ * dashboard still sends means the DB row never reached a terminal state.
  */
 
 import { log } from "../log.js";
@@ -17,7 +19,6 @@ export interface DispatchJob {
   paymentId: string;
   attempts: number;
   maxAttempts: number;
-  idempotencyKey?: string;
   /** Epoch ms of the job's FIRST execution attempt — the retry deadline
    * is measured from here, not from each attempt. Set by tick.ts. */
   firstStartedAtMs?: number;
@@ -26,10 +27,10 @@ export interface DispatchJob {
 interface QueueState {
   /** Jobs ready to be picked up by the executor. */
   pending: DispatchJob[];
-  /** Job-ids currently being executed (so a duplicate push doesn't double-run). */
+  /** Job-ids currently being executed or waiting on a retry timer. */
   inFlight: Set<string>;
-  /** Idempotency keys we have already accepted (so re-pushes no-op). */
-  seenKeys: Set<string>;
+  /** Job-ids accepted and not yet done: pending + inFlight (see above). */
+  live: Set<string>;
   /** Per-job retry timers (so they can be cancelled on shutdown). */
   retryTimers: Map<string, NodeJS.Timeout>;
   /** Is the executor running? (prevents concurrent drain). */
@@ -41,35 +42,23 @@ interface QueueState {
 const state: QueueState = {
   pending: [],
   inFlight: new Set(),
-  seenKeys: new Set(),
+  live: new Set(),
   retryTimers: new Map(),
   draining: false,
   drainWaiters: [],
 };
 
-/** Pure helper exported for tests. */
-export function _dedupeKey(job: DispatchJob): string | null {
-  // Dedup is by EXPLICIT idempotencyKey only. Job-id is NOT a dedupe key
-  // — local retries of the same job must re-execute. The dashboard always
-  // supplies an idempotencyKey; local retries pass undefined.
-  return job.idempotencyKey ?? null;
-}
-
 /**
- * Enqueue a job. Returns `{accepted, deduped}`.
- *  - If the job carries an `idempotencyKey` we've already seen, returns
- *    `{accepted: true, deduped: true}` (caller treats as success).
- *  - Jobs WITHOUT an idempotencyKey (e.g. local retries) are always
- *    enqueued fresh.
+ * Enqueue a job. Returns `{accepted: true, deduped: true}` (caller treats it
+ * as success) when this worker already holds the job.
  */
 export function enqueueLocal(
   job: DispatchJob,
 ): { accepted: true; deduped: boolean } {
-  const key = _dedupeKey(job);
-  if (key !== null && state.seenKeys.has(key)) {
+  if (state.live.has(job.jobId)) {
     return { accepted: true, deduped: true };
   }
-  if (key !== null) state.seenKeys.add(key);
+  state.live.add(job.jobId);
   state.pending.push(job);
   notifyWaiters();
   return { accepted: true, deduped: false };
@@ -82,9 +71,10 @@ export function takeNext(): DispatchJob | null {
   return job;
 }
 
-/** Mark a job as done (successfully or terminally). Frees the inFlight slot. */
+/** Mark a job as done (successfully or terminally); its id can be pushed again. */
 export function markDone(jobId: string): void {
   state.inFlight.delete(jobId);
+  state.live.delete(jobId);
 }
 
 /** Number of jobs waiting. Exported for `/health`. */
@@ -107,18 +97,15 @@ export function cancelAllRetries(): void {
  * Schedule a retry. Pure: this is just bookkeeping around `setTimeout`.
  * `delayMs` is computed by the caller (exponential backoff, etc.).
  *
- * Each retry is keyed by attempt number so two fires of the same timer
- * collapse into one — but a different attempt number creates a distinct
- * enqueue.
+ * The job stays live while it waits, so a sweep push can't start a second
+ * copy; the timer re-queues it directly instead of going through dedupe.
  */
 export function scheduleRetry(job: DispatchJob, delayMs: number): void {
   const t = setTimeout(() => {
     state.retryTimers.delete(job.jobId);
     state.inFlight.delete(job.jobId); // free the slot before re-queueing
-    enqueueLocal({
-      ...job,
-      idempotencyKey: `retry:${job.jobId}:${job.attempts}`,
-    });
+    state.pending.push(job);
+    notifyWaiters();
   }, delayMs);
   state.retryTimers.set(job.jobId, t);
   logv.debug(`scheduled retry jobId=${job.jobId} attempts=${job.attempts} in ${delayMs}ms`);
@@ -146,7 +133,7 @@ export function _resetForTests(): void {
   cancelAllRetries();
   state.pending.length = 0;
   state.inFlight.clear();
-  state.seenKeys.clear();
+  state.live.clear();
   state.drainWaiters.length = 0;
   state.draining = false;
 }

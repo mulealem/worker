@@ -38,6 +38,7 @@ POSTs jobs and the worker calls back at
 | `RELAYS` | `https://payment.com.et,https://relay2…,…` | Comma-separated relay base URLs — all providers share this one round-robin pool. Per-relay key override: `url\|key` entries. |
 | `LOG_JSON` | `1` | Optional. JSON log lines for Coolify's log viewer. |
 | `WORKER_HEARTBEAT_MS` | `10000` | Optional. Fire-and-forget heartbeats to the dashboard for observability. **State never lives here.** |
+| `WORKER_SHUTDOWN_GRACE_MS` | `60000` | Optional. How long a redeploy waits for running jobs and webhooks. **Set the resource's stop timeout to at least the same length**; Docker's default of 10s kills the worker first. |
 | `RELAY_CIRCUIT_BREAKER_THRESHOLD` / `RELAY_CIRCUIT_BREAKER_COOLDOWN_MS` | `4` / `60000` | Optional. Skip a failing relay after N consecutive failures, for this long. |
 
 ### Relay fleet
@@ -79,6 +80,9 @@ remove them from this resource if they're still set.
 
 - Push-driven only. No `setInterval` polling on either side (dashboard ↔
   worker).
+- Redeploys: the old worker stops taking jobs, finishes the running ones,
+  then exits. Anything it couldn't finish is recovered by the dashboard's
+  sweep, so that cron must be scheduled (`dashboard/Deploy.md`).
 - On worker boot, it performs **one** GET against the dashboard to
   drain anything queued while it was down. After that, it idles until
   the dashboard pushes.

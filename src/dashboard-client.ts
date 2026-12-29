@@ -43,7 +43,8 @@ interface CallOptions {
   method?: "GET" | "POST";
   body?: unknown;
   timeoutMs?: number;
-  expectStatus?: number;
+  /** Status(es) that count as success. Default 200. */
+  expectStatus?: number | number[];
   /** When true, the response body is treated as binary bytes (not JSON). */
   rawBytes?: boolean;
   /**
@@ -116,10 +117,10 @@ export async function callDashboard<T = unknown>(
     throw new DashboardError(0, lastCause, `Dashboard unreachable (${lastCause})`);
   }
 
-  const expected = opts.expectStatus ?? 200;
-  if (res.status !== expected) {
+  const expected = [opts.expectStatus ?? 200].flat();
+  if (!expected.includes(res.status)) {
     const body = await res.text().catch(() => "");
-    logv.warn(`dashboard returned ${res.status} (expected ${expected})`, { path, body: body.slice(0, 200) });
+    logv.warn(`dashboard returned ${res.status} (expected ${expected.join(" or ")})`, { path, body: body.slice(0, 200) });
     throw new DashboardError(res.status, body);
   }
 
@@ -187,14 +188,13 @@ export interface VerifierJobClaim {
   maxAttempts: number;
 }
 
-export function claimNextVerifierJob(): Promise<VerifierJobClaim | null> {
-  return callDashboard<VerifierJobClaim | null>(
+/** Claim the next due job: 200 = claimed, 204 = nothing due (`null`). */
+export async function claimNextVerifierJob(): Promise<VerifierJobClaim | null> {
+  const claim = await callDashboard<VerifierJobClaim | undefined>(
     `/api/internal/worker/verifier-jobs/claim`,
-    { method: "GET", expectStatus: 204 },
-  ).catch((err: DashboardError) => {
-    if (err.status === 204) return null;
-    throw err;
-  });
+    { method: "GET", expectStatus: [200, 204] },
+  );
+  return claim ?? null;
 }
 
 export function postVerifierResult(
@@ -216,8 +216,9 @@ export function postVerifierResult(
 export function postVerifierRetry(
   jobId: string,
   body: { lastError: string },
-): Promise<{ ok: true }> {
-  return callDashboard<{ ok: true }>(
+): Promise<{ ok: true; terminal: boolean }> {
+  // No network-level `retries` here: the dashboard counts one attempt per call.
+  return callDashboard<{ ok: true; terminal: boolean }>(
     `/api/internal/worker/verifier-jobs/${encodeURIComponent(jobId)}/retry`,
     { method: "POST", body },
   );
@@ -229,7 +230,8 @@ export function postVerifierFail(
 ): Promise<{ ok: true }> {
   return callDashboard<{ ok: true }>(
     `/api/internal/worker/verifier-jobs/${encodeURIComponent(jobId)}/fail`,
-    { method: "POST", body },
+    // Idempotent (sets a terminal status), so a network blip is worth retrying.
+    { method: "POST", body, retries: 2 },
   );
 }
 
@@ -247,14 +249,18 @@ export interface WebhookDeliveryClaim {
   webhookSigningSecret: string | null;
 }
 
-export function claimNextWebhookDelivery(): Promise<WebhookDeliveryClaim | null> {
-  return callDashboard<WebhookDeliveryClaim | null>(
-    `/api/internal/worker/webhook-deliveries/claim`,
-    { method: "GET", expectStatus: 204 },
-  ).catch((err: DashboardError) => {
-    if (err.status === 204) return null;
-    throw err;
-  });
+/**
+ * Claim one specific delivery. `null` (204) means it is no longer PENDING —
+ * already sent, being sent elsewhere, or cancelled — so there is nothing to do.
+ */
+export async function claimWebhookDelivery(
+  deliveryId: string,
+): Promise<WebhookDeliveryClaim | null> {
+  const claim = await callDashboard<WebhookDeliveryClaim | undefined>(
+    `/api/internal/worker/webhook-deliveries/claim?id=${encodeURIComponent(deliveryId)}`,
+    { method: "GET", expectStatus: [200, 204] },
+  );
+  return claim ?? null;
 }
 
 export function postWebhookResult(
@@ -270,7 +276,8 @@ export function postWebhookResult(
 ): Promise<{ ok: true }> {
   return callDashboard<{ ok: true }>(
     `/api/internal/worker/webhook-deliveries/${encodeURIComponent(deliveryId)}/result`,
-    { method: "POST", body },
+    // Idempotent (absolute values), and losing it means re-sending the webhook.
+    { method: "POST", body, retries: 2 },
   );
 }
 

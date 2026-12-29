@@ -9,7 +9,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import {
   _resetForTests,
-  _dedupeKey,
   enqueueLocal,
   inFlightCount,
   markDone,
@@ -34,15 +33,6 @@ beforeEach(() => {
   _resetForTests();
 });
 
-describe("dedupeKey", () => {
-  it("uses idempotencyKey when present", () => {
-    expect(_dedupeKey(makeJob({ idempotencyKey: "boot:abc" }))).toBe("boot:abc");
-  });
-  it("returns null when no idempotencyKey (local retries must re-execute)", () => {
-    expect(_dedupeKey(makeJob({ jobId: "job-42" }))).toBeNull();
-  });
-});
-
 describe("enqueueLocal", () => {
   it("accepts a fresh job and reports deduped=false", () => {
     const r = enqueueLocal(makeJob());
@@ -50,23 +40,27 @@ describe("enqueueLocal", () => {
     expect(pendingCount()).toBe(1);
   });
 
-  it("dedupes a duplicate push by idempotencyKey", () => {
-    enqueueLocal(makeJob({ idempotencyKey: "k1" }));
-    const r = enqueueLocal(makeJob({ idempotencyKey: "k1" }));
-    expect(r.deduped).toBe(true);
+  it("dedupes a job that is queued, running or waiting to retry", () => {
+    enqueueLocal(makeJob());
+    expect(enqueueLocal(makeJob()).deduped).toBe(true); // queued
+    takeNext();
+    expect(enqueueLocal(makeJob()).deduped).toBe(true); // running
+    scheduleRetry(makeJob({ attempts: 1 }), 60_000);
+    expect(enqueueLocal(makeJob()).deduped).toBe(true); // waiting to retry
+    expect(pendingCount()).toBe(0);
+  });
+
+  it("accepts the same job again once it is done, so a sweep can recover it", () => {
+    enqueueLocal(makeJob());
+    takeNext();
+    markDone("job-1");
+    expect(enqueueLocal(makeJob({ attempts: 1 })).deduped).toBe(false);
     expect(pendingCount()).toBe(1);
   });
 
-  it("does NOT dedupe by jobId alone (local retries must re-execute)", () => {
+  it("treats different job ids as distinct jobs", () => {
     enqueueLocal(makeJob({ jobId: "j-1" }));
-    const r = enqueueLocal(makeJob({ jobId: "j-1" }));
-    expect(r.deduped).toBe(false);
-    expect(pendingCount()).toBe(2);
-  });
-
-  it("treats different idempotencyKeys as distinct jobs", () => {
-    enqueueLocal(makeJob({ idempotencyKey: "k1", jobId: "j-1" }));
-    enqueueLocal(makeJob({ idempotencyKey: "k2", jobId: "j-2" }));
+    enqueueLocal(makeJob({ jobId: "j-2" }));
     expect(pendingCount()).toBe(2);
   });
 });

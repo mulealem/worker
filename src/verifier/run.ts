@@ -82,12 +82,9 @@ export async function runVerifierJob(
     logv.info(
       `payment ${paymentId} is ${ctx.payment.status}, no work to do`,
     );
-    await postVerifierResult(jobId, {
-      status: "SKIPPED",
-      extractedData: null,
-      receiptReference: null,
-      lastError: null,
-    });
+    // Job-row-only update: the payment is already decided, so its extracted
+    // data and receiptReference (replay protection) must not be cleared.
+    await postVerifierResult(jobId, { status: "SKIPPED", lastError: null });
     return {
       result: { status: "SKIPPED", reason: "payment not pending" },
       autoApproved: false,

@@ -24,11 +24,22 @@ import { dispatchRouter } from "./routes/dispatch.js";
 import { scanVerifyRouter } from "./routes/scan-verify.js";
 import { requireWorkerApi } from "./auth.js";
 import { log } from "./log.js";
-import { startWorkers } from "./workers/tick.js";
+import { settleWithin } from "./settle.js";
+import { drainWebhooks } from "./webhook/queue.js";
+import { drainWorkers, startWorkers } from "./workers/tick.js";
 
 const logv = log.child({ module: "server" });
 
 const PORT = Number(process.env.PORT ?? 3004);
+
+/**
+ * How long a shutdown waits for running work. The platform's own stop timeout
+ * must be at least this long or it kills the process first (Docker's default
+ * is only 10s).
+ */
+const SHUTDOWN_GRACE_MS = Math.max(0, Number(process.env.WORKER_SHUTDOWN_GRACE_MS ?? 60_000));
+
+let shuttingDown = false;
 
 const app = express();
 
@@ -54,6 +65,13 @@ app.use((req, res, next) => {
 
 // Unauthenticated /health (mounted at the root).
 app.use(healthRouter());
+
+// A push accepted while shutting down would be lost with this process. Refuse
+// it so the dashboard knows the row still needs a worker.
+app.use((_req, res, next) => {
+  if (!shuttingDown) return next();
+  res.status(503).set("connection", "close").json({ error: "Worker is shutting down" });
+});
 
 // Authenticated routes. Each router is wrapped with the bearer middleware
 // so the request is gated before the handler runs.
@@ -120,14 +138,25 @@ async function reconcileOnBoot(): Promise<void> {
   }
 }
 
-function shutdown(signal: string): void {
-  logv.info(`received ${signal}, draining`);
-  server.close(() => {
-    logv.info("server closed");
-    process.exit(0);
-  });
-  setTimeout(() => process.exit(1), 10_000).unref();
+/** Finish what is running, then exit. Exit code 1 means work was cut off. */
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logv.info(`received ${signal}, draining for up to ${SHUTDOWN_GRACE_MS}ms`);
+  // Stops new connections; in-flight requests (e.g. run-sync) may finish.
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  const [jobs, webhooks] = await Promise.all([
+    drainWorkers(SHUTDOWN_GRACE_MS),
+    drainWebhooks(SHUTDOWN_GRACE_MS),
+    settleWithin([closed], SHUTDOWN_GRACE_MS),
+  ]);
+  if (jobs + webhooks > 0) {
+    logv.warn(`grace period over, abandoning ${jobs} job(s) and ${webhooks} webhook(s)`);
+    process.exit(1);
+  }
+  logv.info("drained, exiting");
+  process.exit(0);
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));

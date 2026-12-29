@@ -23,6 +23,7 @@ import {
   tripAdapterCircuit,
   type AdapterCallResult,
   type AdapterStats,
+  type IsAnswer,
 } from "./transport.js";
 import { log } from "..\/log.js";
 
@@ -49,6 +50,8 @@ export interface PoolConfig {
   failureThreshold: number;
   /** Circuit breaker cooldown (ms). Default 60000. */
   cooldownMs: number;
+  /** Error statuses that are the bank's own answer, not a failure to retry. */
+  isAnswer?: IsAnswer;
 }
 
 export const DEFAULT_POOL_CONFIG: PoolConfig = {
@@ -117,7 +120,10 @@ export class TransportPool {
             `(timeout=${perAttemptTimeoutMs}ms)`,
         );
         try {
-          const result = await adapter.fetch(url, { timeoutMs: perAttemptTimeoutMs });
+          const result = await adapter.fetch(url, {
+            timeoutMs: perAttemptTimeoutMs,
+            ...(this.cfg.isAnswer ? { isAnswer: this.cfg.isAnswer } : {}),
+          });
           logv.info(
             `[transport-pool] adapter=${adapter.id} url=${url} attempt=${attempt}/${this.cfg.maxAttempts} OK ` +
               `status=${result.status} totalElapsedMs=${Date.now() - poolStartedAt}`,

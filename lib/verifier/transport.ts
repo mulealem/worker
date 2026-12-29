@@ -35,6 +35,13 @@ export interface AdapterStats {
   circuitOpenUntilMs: number | null;
 }
 
+/**
+ * Recognises an error status that is really the bank's own answer. CBE says
+ * "no such receipt" with HTTP 502; without this the call is retried and the
+ * healthy relay that carried it is blamed.
+ */
+export type IsAnswer = (status: number, body: string) => boolean;
+
 export interface AdapterCallResult {
   body: string;
   status: number;
@@ -83,7 +90,7 @@ export interface TransportAdapter {
    * Fetch a URL using this adapter's strategy (direct fetch, regional
    * relay, …). Returns body + status. Throws `TransportError` on failure.
    */
-  fetch(url: string, opts?: { timeoutMs?: number }): Promise<AdapterCallResult>;
+  fetch(url: string, opts?: { timeoutMs?: number; isAnswer?: IsAnswer }): Promise<AdapterCallResult>;
   stats(): AdapterStats;
 }
 
@@ -162,6 +169,11 @@ export function directFetchAdapter(
         });
         const elapsed = Date.now() - startedAt;
         if (!res.ok) {
+          const body = opts2?.isAnswer ? await res.text().catch(() => "") : "";
+          if (opts2?.isAnswer?.(res.status, body)) {
+            recordSuccess(elapsed);
+            return { body, status: res.status, contentType: res.headers.get("content-type") };
+          }
           recordFailure();
           const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
           const code =
@@ -309,6 +321,11 @@ export function relayFetchAdapter(
           });
         }
         if (res.status === 502 || res.status === 504 || res.status === 503) {
+          const body = opts2?.isAnswer ? await res.text().catch(() => "") : "";
+          if (opts2?.isAnswer?.(res.status, body)) {
+            recordSuccess(elapsed);
+            return { body, status: res.status, contentType: res.headers.get("content-type") };
+          }
           recordFailure();
           throw new TransportError("STATUS_5XX", `relay upstream unreachable (${res.status})`, {
             status: res.status,
@@ -343,14 +360,15 @@ export function relayFetchAdapter(
         // the upstream returned 404 the relay returns 200 with body=""; we
         // convert that into a permanent failure.
         const upstreamStatus = Number(res.headers.get("x-upstream-status") ?? "200");
-        if (upstreamStatus === 404 || upstreamStatus === 410) {
+        const isAnswer = upstreamStatus >= 400 && opts2?.isAnswer?.(upstreamStatus, body);
+        if (!isAnswer && (upstreamStatus === 404 || upstreamStatus === 410)) {
           recordFailure();
           throw new TransportError("STATUS_4XX", `upstream HTTP ${upstreamStatus}`, {
             status: upstreamStatus,
             retryable: false,
           });
         }
-        if (upstreamStatus >= 500 || upstreamStatus === 408 || upstreamStatus === 429) {
+        if (!isAnswer && (upstreamStatus >= 500 || upstreamStatus === 408 || upstreamStatus === 429)) {
           recordFailure();
           throw new TransportError("STATUS_5XX", `upstream HTTP ${upstreamStatus}`, {
             status: upstreamStatus,

@@ -18,6 +18,32 @@ export function parseAmount(text: string | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const CLOCK = String.raw`,? (\d{1,2}):(\d{2})(?::(\d{2}))? ?([ap]m)$`;
+const NUMERIC_DATE_RE = new RegExp(String.raw`^(\d{1,2})/(\d{1,2})/(\d{4})${CLOCK}`, "i");
+const NAMED_DATE_RE = new RegExp(String.raw`^([a-z]{3})[a-z]* (\d{1,2}),? (\d{4})${CLOCK}`, "i");
+
+/**
+ * "5/20/2026, 7:29:00 PM" or "Oct 3, 2026, 9:05 AM", printed in Addis Ababa
+ * time, as an ISO instant. The bank doesn't state the zone, and reading it in
+ * the server's zone (UTC in the containers) puts a fresh payment three hours in
+ * the future, which the approval gate refuses. Unknown layouts come back as is.
+ */
+export function addisDateTime(raw: string | null | undefined): string | null {
+  const text = raw?.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const numeric = text.match(NUMERIC_DATE_RE);
+  const m = numeric ?? text.match(NAMED_DATE_RE);
+  if (!m) return text;
+  const month = numeric ? Number(m[1]) : MONTHS.indexOf(m[1].toLowerCase()) + 1;
+  if (month < 1 || month > 12) return text;
+  const hour = (Number(m[4]) % 12) + (m[7].toLowerCase() === "pm" ? 12 : 0);
+  // Ethiopia is UTC+3 all year.
+  return new Date(
+    Date.UTC(Number(m[3]), month - 1, Number(m[2]), hour - 3, Number(m[5]), Number(m[6] ?? 0)),
+  ).toISOString();
+}
+
 /** Try a list of ISO date patterns; return the first match (ISO) or the raw text. */
 export function normalizeDate(raw: string | null | undefined): string | null {
   if (!raw) return null;
