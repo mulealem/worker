@@ -23,7 +23,7 @@ export function healthRouter(): Router {
       const base = (process.env.DASHBOARD_URL ?? "").replace(/\/+$/, "");
       const token = process.env.WORKER_API_TOKEN ?? "";
       if (base && token) {
-        const r2 = await fetch(`${base}/internal/worker/health-check`, {
+        const r2 = await fetch(`${base}/api/internal/worker/health-check`, {
           method: "GET",
           headers: { authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(2_000),

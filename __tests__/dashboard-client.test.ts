@@ -2,7 +2,7 @@
  * The claim calls answer 200 with a row or 204 with nothing. Treating the 200
  * as a failure loses the job: the dashboard has already marked it PROCESSING.
  */
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 let client: typeof import("../src/dashboard-client.js");
 const fetchMock = vi.fn<typeof fetch>();
@@ -15,6 +15,8 @@ beforeAll(async () => {
 });
 
 afterEach(() => fetchMock.mockReset());
+// All test files share one process, so give the real fetch back.
+afterAll(() => vi.unstubAllGlobals());
 
 const claims = [
   {

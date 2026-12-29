@@ -1,6 +1,6 @@
 /** Merchant webhook sending: what goes out, and when it is retried. */
 import { createHmac } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/dashboard-client.js", () => ({
   claimWebhookDelivery: vi.fn(),
@@ -39,6 +39,9 @@ beforeEach(() => {
   report.mockResolvedValue({ ok: true });
   fetchMock.mockImplementation(async () => new Response("ok"));
 });
+// All test files share one process, so give the real fetch back.
+afterAll(() => vi.unstubAllGlobals());
+
 afterEach(() => {
   vi.useRealTimers();
   _resetForTests();

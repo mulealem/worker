@@ -56,8 +56,8 @@ remove them from this resource if they're still set.
 
 1. **The dashboard must already be deployed.** The worker's
    `dashboard-client.ts` throws on boot if `DASHBOARD_URL` or
-   `WORKER_API_TOKEN` is missing, and its health probe
-   (`/health`) returns 503 if it can't reach the dashboard.
+   `WORKER_API_TOKEN` is missing, and `/health` reports
+   `"status":"degraded"` if it can't reach the dashboard.
 2. Add the **Application** resource with the env vars above.
 3. Deploy. The container:
    - `npm install --no-audit` (dev dependencies included — the Dockerfile
